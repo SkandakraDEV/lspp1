@@ -1,67 +1,53 @@
-# ---------- Stage 1: Vendor Builder ----------
-FROM php:8.4-cli AS vendor
-
-WORKDIR /app
-
-RUN apt-get update \
- && apt-get install -y --no-install-recommends git unzip libzip-dev \
- && docker-php-ext-install zip \
- && rm -rf /var/lib/apt/lists/*
-
-COPY composer.json ./
-COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
-
-RUN composer install \
-    --no-dev \
-    --no-scripts \
-    --optimize-autoloader \
-    --no-interaction
-
-# ---------- Stage 2: Asset Builder ----------
-FROM node:20 AS assets
-
-WORKDIR /app
-COPY package*.json ./
-RUN npm install
-
-COPY . .
-RUN npm run build
-
-# ---------- Stage 3: Final Production ----------
-FROM php:8.4-apache
+FROM php:8.4.1-apache
 
 WORKDIR /var/www/html
 
-ENV APACHE_DOCUMENT_ROOT=/var/www/html/public
-
-RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-    libpng-dev \
-    libonig-dev \
-    libxml2-dev \
-    libzip-dev \
+RUN apt-get update && apt-get install -y \
+    git \
     unzip \
- && docker-php-ext-install pdo_mysql mbstring bcmath gd zip \
- && a2enmod rewrite \
- && sed -ri -e 's!/var/www/html!${APACHE_DOCUMENT_ROOT}!g' \
-    /etc/apache2/sites-available/*.conf \
-    /etc/apache2/apache2.conf \
-    /etc/apache2/conf-available/*.conf \
- && apt-get clean \
- && rm -rf /var/lib/apt/lists/*
+    curl \
+    libzip-dev \
+    libpng-dev \
+    libjpeg-dev \
+    libfreetype6-dev \
+    libonig-dev \
+    default-mysql-client \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y nodejs \
+    && docker-php-ext-configure gd --with-freetype --with-jpeg \
+    && docker-php-ext-install -j$(nproc) \
+        pdo_mysql \
+        mbstring \
+        exif \
+        pcntl \
+        bcmath \
+        gd \
+        zip \
+        opcache \
+    && a2enmod rewrite \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copy source
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+
+COPY docker/apache/000-default.conf /etc/apache2/sites-available/000-default.conf
+
+COPY composer.json composer.lock ./
+RUN composer install --optimize-autoloader --no-scripts --no-interaction
+
+COPY package.json package-lock.json* ./
+RUN npm ci
+
 COPY . .
 
-# Copy vendor dari stage sebelumnya
-COPY --from=vendor /app/vendor vendor
+RUN npm run build \
+    && composer dump-autoload --optimize \
+    && chown -R www-data:www-data storage bootstrap/cache public \
+    && chmod -R 775 public storage bootstrap/cache
 
-# Copy assets
-COPY --from=assets /app/public/build public/build
-
-RUN chown -R www-data:www-data storage bootstrap/cache \
- && chmod -R 775 storage bootstrap/cache
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
 
 EXPOSE 80
 
+ENTRYPOINT ["entrypoint.sh"]
 CMD ["apache2-foreground"]
